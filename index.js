@@ -17,6 +17,7 @@
                 vendetta.ui.toasts.showToast("Elapsed Timer: RowManager not found");
                 return;
             }
+
             if (!dispatcher || !messageStore || !userStore || !channelStore) {
                 vendetta.ui.toasts.showToast("Elapsed Timer: required Discord stores unavailable");
                 return;
@@ -27,6 +28,7 @@
             let refreshTimer = null;
             let tickTimer = null;
             let activeTarget = null;
+
             const needsRedraw = new Set();
             const originalTimestamps = new WeakMap();
 
@@ -35,37 +37,53 @@
 
             function getLoadedMessages(channelId) {
                 const collection = messageStore.getMessages?.(channelId);
+
                 if (Array.isArray(collection)) return collection;
+
                 return collection?.toArray?.() ?? collection?._array ?? [];
             }
 
             function getLatestOwnMessage(channelId) {
                 const userId = currentUserId();
+
                 if (!channelId || !userId) return null;
 
                 let latest = null;
+
                 for (const message of getLoadedMessages(channelId)) {
                     const authorId = message?.author?.id ?? message?.author_id;
+
                     if (authorId !== userId || !message?.id) continue;
-                    if (!latest || String(message.id) > String(latest.id)) latest = message;
+
+                    if (!latest || String(message.id) > String(latest.id)) {
+                        latest = message;
+                    }
                 }
+
                 if (!latest) return null;
 
-                const snowflakeTime = Math.floor(Number(latest.id) / 4194304) + 1420070400000;
+                const snowflakeTime =
+                    Math.floor(Number(latest.id) / 4194304) + 1420070400000;
+
                 const parsedTimestamp = Date.parse(latest.timestamp ?? "");
+
                 return {
                     id: String(latest.id),
                     channelId: String(channelId),
                     startedAt: Number.isFinite(snowflakeTime)
                         ? snowflakeTime
-                        : (Number.isFinite(parsedTimestamp) ? parsedTimestamp : Date.now())
+                        : (Number.isFinite(parsedTimestamp)
+                            ? parsedTimestamp
+                            : Date.now())
                 };
             }
 
             function formatElapsed(startedAt) {
                 const elapsed = Math.max(0, Date.now() - startedAt);
+
                 if (elapsed < 60000) {
                     const seconds = Math.floor(elapsed / 1000);
+
                     return `00:${String(seconds).padStart(2, "0")}`;
                 }
 
@@ -81,13 +99,16 @@
                 for (const [size, name] of units) {
                     if (elapsed >= size) {
                         const count = Math.floor(elapsed / size);
+
                         return `${count} ${name}${count === 1 ? "" : "s"} ago`;
                     }
                 }
+
                 return "1 minute ago";
             }
                         function redrawMessage(channelId, messageId) {
                 if (!channelId || !messageId) return;
+
                 needsRedraw.add(String(messageId));
 
                 setTimeout(() => {
@@ -109,21 +130,35 @@
                 const channelId = currentChannelId();
                 const next = getLatestOwnMessage(channelId);
 
-                if (activeTarget?.id === next?.id &&
-                    activeTarget?.channelId === next?.channelId) return;
+                if (
+                    activeTarget?.id === next?.id &&
+                    activeTarget?.channelId === next?.channelId
+                ) {
+                    return;
+                }
 
                 const previous = activeTarget;
                 activeTarget = next;
 
-                if (previous) redrawMessage(previous.channelId, previous.id);
-                if (next) redrawMessage(next.channelId, next.id);
+                if (previous) {
+                    redrawMessage(previous.channelId, previous.id);
+                }
+
+                if (next) {
+                    redrawMessage(next.channelId, next.id);
+                }
             }
 
             function scheduleNextTick() {
                 clearTimeout(tickTimer);
+
                 if (!activeTarget) return;
 
-                const elapsed = Math.max(0, Date.now() - activeTarget.startedAt);
+                const elapsed = Math.max(
+                    0,
+                    Date.now() - activeTarget.startedAt
+                );
+
                 let delay;
 
                 if (elapsed < 60000) {
@@ -137,13 +172,20 @@
                         3600000,
                         60000
                     ];
-                    const unit = units.find(size => elapsed >= size) || 60000;
+
+                    const unit =
+                        units.find(size => elapsed >= size) || 60000;
+
                     delay = unit - (elapsed % unit);
                 }
 
                 tickTimer = setTimeout(() => {
                     if (activeTarget) {
-                        redrawMessage(activeTarget.channelId, activeTarget.id);
+                        redrawMessage(
+                            activeTarget.channelId,
+                            activeTarget.id
+                        );
+
                         scheduleNextTick();
                     }
                 }, Math.max(250, delay + 50));
@@ -158,34 +200,49 @@
                 "generate",
                 RowManager.prototype,
                 ([args], row) => {
-                    const messageRow = row?.type === 1 ? row.message : null;
+                    const messageRow =
+                        row?.type === 1 ? row.message : null;
+
                     const message = args?.message;
+
                     if (!messageRow || !message?.id) return;
 
                     const id = String(message.id);
+                    const currentTimestamp =
+                        String(messageRow.timestamp ?? "");
 
                     if (needsRedraw.delete(id)) {
                         row.changeType = 2;
                     }
 
-                    if (!originalTimestamps.has(messageRow)) {
-                        originalTimestamps.set(
-                            messageRow,
-                            messageRow.timestamp ?? ""
-                        );
+                    let original = originalTimestamps.get(messageRow);
+
+                    // Only save a real timestamp. Never cache an empty value.
+                    if (!original) {
+                        if (
+                            !currentTimestamp ||
+                            currentTimestamp.includes(" · ")
+                        ) {
+                            return;
+                        }
+
+                        original = currentTimestamp;
+                        originalTimestamps.set(messageRow, original);
                     }
 
-                    const original = originalTimestamps.get(messageRow);
                     const isTarget =
                         activeTarget &&
                         id === activeTarget.id &&
                         String(message.channel_id) === activeTarget.channelId &&
-                        activeTarget.channelId === String(currentChannelId());
+                        activeTarget.channelId ===
+                            String(currentChannelId());
 
                     if (isTarget) {
                         messageRow.timestamp =
                             `${original} · ${formatElapsed(activeTarget.startedAt)}`;
-                    } else {
+                    } else if (
+                        currentTimestamp.startsWith(`${original} · `)
+                    ) {
                         messageRow.timestamp = original;
                     }
                 }
@@ -193,7 +250,10 @@
 
             const subscribe = (event, callback) => {
                 dispatcher.subscribe(event, callback);
-                subscriptions.push(() => dispatcher.unsubscribe(event, callback));
+
+                subscriptions.push(() => {
+                    dispatcher.unsubscribe(event, callback);
+                });
             };
 
             const delayedRefresh = () => {
@@ -203,24 +263,30 @@
 
             subscribe("MESSAGE_CREATE", payload => {
                 const message = payload?.message;
+
                 if (
                     message?.author?.id === currentUserId() &&
-                    String(message.channel_id) === String(currentChannelId())
+                    String(message.channel_id) ===
+                        String(currentChannelId())
                 ) {
                     delayedRefresh();
                 }
             });
 
             subscribe("CHANNEL_SELECT", delayedRefresh);
-            subscribe("MESSAGE_UPDATE", delayedRefresh);
 
             refreshTarget();
+
             vendetta.ui.toasts.showToast("Elapsed Timer: running");
 
             cleanup = () => {
                 clearTimeout(refreshTimer);
                 clearTimeout(tickTimer);
-                for (const unsubscribe of subscriptions) unsubscribe();
+
+                for (const unsubscribe of subscriptions) {
+                    unsubscribe();
+                }
+
                 unpatch?.();
                 unpatch = null;
                 activeTarget = null;
