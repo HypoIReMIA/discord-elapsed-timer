@@ -1,11 +1,11 @@
 {
   "name": "Discord Elapsed Timer",
-  "description": "Displays a live elapsed-time counter beside every message timestamp.",
+  "description": "Displays a live elapsed-time counter beside your latest sent message.",
   "authors": [
     {
       "name": "Mahdi Mahmoodi"
     }
   ],
   "main": "index.js",
-  "hash": "ca95e1212be79ee9c1d5478273cb75862d9fb1159dc9239693cedd91b1c4867d"
+  "hash": "b0e155ae87e7ea641954051ffba52a9af5c7daa608e4dba1375952a7adea9398"
 }
