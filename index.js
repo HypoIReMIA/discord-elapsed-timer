@@ -8,194 +8,196 @@
         const UserStore = metro.findByStoreName("UserStore");
         const dispatcher = metro.common?.FluxDispatcher;
 
-        if (typeof RowManager?.prototype?.generate !== "function") {
-            throw new Error("Discord's message row generator wasn't found");
-        }
+        if (typeof RowManager?.prototype?.generate !== "function") throw new Error("Discord's message row generator wasn't found");
         if (typeof SelectedChannelStore?.getChannelId !== "function" ||
             typeof MessageStore?.getMessages !== "function" ||
+            typeof MessageStore?.getMessage !== "function" ||
             typeof UserStore?.getCurrentUser !== "function" ||
+            typeof dispatcher?.subscribe !== "function" ||
+            typeof dispatcher?.unsubscribe !== "function" ||
             typeof dispatcher?.dispatch !== "function") {
-            throw new Error("Discord's message stores or dispatcher weren't found");
+            throw new Error("Discord's message stores or event dispatcher weren't found");
         }
 
+        const REDRAW_FLAG = 0x10000000;
         const pendingRedraw = new Set();
+        const baseTimestamps = new Map();
         let activeTarget = null;
-        let activeMessageId = null;
-        let lastChannelId = null;
-        let unpatch = null;
+        let activeChannelId = null;
         let interval = null;
+        let unpatch = null;
+
+        function currentUserId() {
+            return UserStore.getCurrentUser()?.id;
+        }
+
+        function loadedMessages(channelId) {
+            const collection = MessageStore.getMessages(channelId);
+            return collection?.toArray?.() ?? collection?._array ?? [];
+        }
 
         function messageTime(message) {
-            const raw = message?.timestamp;
-            let value;
-
-            if (raw != null && typeof raw.valueOf === "function") {
-                const numeric = Number(raw.valueOf());
-                if (Number.isFinite(numeric) && numeric > 0) value = numeric;
-            }
-
-            if (value == null && raw != null) {
-                const parsed = Date.parse(String(raw));
-                if (Number.isFinite(parsed)) value = parsed;
-            }
-
-            if (value == null && message?.id) {
+            if (message?.id) {
                 try {
-                    value = Number((BigInt(message.id) >> 22n) + 1420070400000n);
+                    const value = Number((BigInt(message.id) >> 22n) + 1420070400000n);
+                    if (Number.isFinite(value) && value > 0) return value;
                 } catch (_) {}
             }
-
-            return value;
-        }
-
-        function formatElapsed(timestamp) {
-            const total = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
-            const hours = Math.floor(total / 3600);
-            const minutes = Math.floor((total % 3600) / 60);
-            const seconds = total % 60;
-
-            return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
-        }
-                unpatch = patcher.after("generate", RowManager.prototype, ([args], row) => {
-            try {
-                const rowMessage = row?.type === 1 ? row.message : undefined;
-                const sourceMessage = args?.message;
-
-                if (!rowMessage || !sourceMessage) return;
-
-                if (pendingRedraw.delete(rowMessage.id)) {
-                    row.changeType = 2;
-                }
-
-                if (typeof rowMessage.timestamp !== "string") return;
-
-                const baseTimestamp = rowMessage.timestamp.replace(
-                    / · \d{2,}:\d{2}:\d{2}$/,
-                    ""
-                );
-
-                rowMessage.timestamp = baseTimestamp;
-
-                if (rowMessage.id !== activeMessageId) return;
-                if (sourceMessage.author?.id !== UserStore.getCurrentUser()?.id) return;
-
-                const timestamp = messageTime(sourceMessage);
-                if (!Number.isFinite(timestamp)) return;
-
-                rowMessage.timestamp = `${baseTimestamp} · ${formatElapsed(timestamp)}`;
-            } catch (error) {
-                logger.error("Elapsed Timer couldn't update the latest sent message", error);
+            const raw = message?.timestamp;
+            if (raw != null) {
+                const numeric = Number(raw.valueOf?.());
+                if (Number.isFinite(numeric) && numeric > 0) return numeric;
+                const parsed = Date.parse(String(raw));
+                if (Number.isFinite(parsed)) return parsed;
             }
-        });
+            return null;
+        }
+
+        function formatElapsed(startedAt) {
+            const elapsed = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+            const hours = Math.floor(elapsed / 3600);
+            const minutes = Math.floor((elapsed % 3600) / 60);
+            const seconds = elapsed % 60;
+            return [hours, minutes, seconds].map(v => String(v).padStart(2, "0")).join(":");
+        }
 
         function redrawMessage(channelId, messageId) {
             if (!channelId || !messageId) return;
+            const record = MessageStore.getMessage(channelId, messageId);
+            if (!record) return;
 
             pendingRedraw.add(messageId);
+            if (pendingRedraw.size > 500) pendingRedraw.delete(pendingRedraw.values().next().value);
 
-            setTimeout(() => {
-                try {
-                    dispatcher.dispatch({
-                        type: "MESSAGE_UPDATE",
-                        message: {
-                            id: messageId,
-                            channel_id: channelId
-                        }
-                    });
-                } catch (error) {
-                    logger.error("Elapsed Timer couldn't refresh a message", error);
-                }
-            }, 0);
-        }
-                function refreshLatestSentMessage() {
             try {
-                const channelId = SelectedChannelStore.getChannelId();
-                const userId = UserStore.getCurrentUser()?.id;
-
-                if (!channelId || !userId) {
-                    if (activeTarget) {
-                        redrawMessage(activeTarget.channelId, activeTarget.id);
+                dispatcher.dispatch({
+                    type: "MESSAGE_UPDATE",
+                    message: {
+                        id: messageId,
+                        channel_id: channelId,
+                        flags: (record.flags | 0) ^ REDRAW_FLAG
                     }
-
-                    activeTarget = null;
-                    activeMessageId = null;
-                    lastChannelId = null;
-                    return;
-                }
-
-                const collection = MessageStore.getMessages(channelId);
-                const messages = collection?.toArray?.() ?? collection?._array ?? [];
-
-                if (lastChannelId !== channelId) {
-                    if (activeTarget) {
-                        redrawMessage(activeTarget.channelId, activeTarget.id);
-                    }
-
-                    activeTarget = null;
-                    activeMessageId = null;
-                    lastChannelId = channelId;
-
-                    for (const message of messages.slice(-60)) {
-                        if (message?.id) {
-                            redrawMessage(channelId, message.id);
-                        }
-                    }
-                }
-
-                let latest = null;
-
-                for (let i = messages.length - 1; i >= 0; i--) {
-                    const message = messages[i];
-
-                    if (message?.author?.id === userId) {
-                        latest = message;
-                        break;
-                    }
-                }
-
-                const nextTarget = latest?.id
-                    ? {
-                        channelId: latest.channel_id ?? channelId,
-                        id: latest.id
-                    }
-                    : null;
-
-                const changed =
-                    activeTarget?.id !== nextTarget?.id ||
-                    activeTarget?.channelId !== nextTarget?.channelId;
-
-                if (changed && activeTarget) {
-                    redrawMessage(activeTarget.channelId, activeTarget.id);
-                }
-
-                activeTarget = nextTarget;
-                activeMessageId = nextTarget?.id ?? null;
-
-                if (activeTarget) {
-                    redrawMessage(activeTarget.channelId, activeTarget.id);
-                }
+                });
             } catch (error) {
-                logger.error("Elapsed Timer couldn't find the latest sent message", error);
+                pendingRedraw.delete(messageId);
+                logger.error("Elapsed Timer couldn't redraw a message", error);
             }
         }
 
-        interval = setInterval(refreshLatestSentMessage, 1000);
-        refreshLatestSentMessage();
+        function setActiveTarget(message, channelId) {
+            const next = message?.id ? {
+                id: message.id,
+                channelId: message.channel_id ?? channelId,
+                nonce: message.nonce ?? null,
+                startedAt: messageTime(message)
+            } : null;
+
+            if (activeTarget?.id === next?.id && activeTarget?.channelId === next?.channelId) {
+                if (next?.nonce) activeTarget.nonce = next.nonce;
+                if (next?.startedAt) activeTarget.startedAt = next.startedAt;
+                return;
+            }
+
+            const previous = activeTarget;
+            activeTarget = next;
+            if (previous) redrawMessage(previous.channelId, previous.id);
+            if (activeTarget) redrawMessage(activeTarget.channelId, activeTarget.id);
+        }
+                function findLatestOwnMessage(channelId) {
+            const userId = currentUserId();
+            if (!channelId || !userId) return null;
+            const messages = loadedMessages(channelId);
+            for (let i = messages.length - 1; i >= 0; i--) {
+                if (messages[i]?.author?.id === userId) return messages[i];
+            }
+            return null;
+        }
+
+        function selectChannel(channelId) {
+            if (!channelId) {
+                activeChannelId = null;
+                setActiveTarget(null);
+                return;
+            }
+            if (activeChannelId === channelId) return;
+            activeChannelId = channelId;
+            setActiveTarget(findLatestOwnMessage(channelId), channelId);
+        }
+
+        function onMessageCreate(payload) {
+            const message = payload?.message;
+            const channelId = message?.channel_id ?? payload?.channelId;
+            if (!message?.id || !channelId || channelId !== SelectedChannelStore.getChannelId()) return;
+            if (message.author?.id !== currentUserId()) return;
+            setActiveTarget(message, channelId);
+        }
+
+        function onChannelSelect(payload) {
+            const requested = payload?.channelId ?? payload?.channel_id ?? null;
+            setTimeout(() => {
+                const selected = SelectedChannelStore.getChannelId() ?? requested;
+                if (selected !== activeChannelId) selectChannel(selected);
+            }, 0);
+        }
+
+        function decorateRow([input], row) {
+            try {
+                const message = row?.type === 1 ? row.message : null;
+                if (!message?.id) return;
+
+                if (pendingRedraw.delete(message.id)) row.changeType = 2;
+
+                const existing = typeof message.timestamp === "string" ? message.timestamp : "";
+                if (!baseTimestamps.has(message.id)) {
+                    baseTimestamps.set(message.id, existing.replace(/ · \d{2,}:\d{2}:\d{2}$/, ""));
+                    if (baseTimestamps.size > 2000) baseTimestamps.delete(baseTimestamps.keys().next().value);
+                }
+
+                const base = baseTimestamps.get(message.id);
+                if (typeof base !== "string") return;
+                message.timestamp = base;
+
+                if (!activeTarget || message.id !== activeTarget.id) return;
+                if (activeTarget.channelId !== (message.channel_id ?? input?.channelId ?? input?.message?.channel_id)) return;
+
+                const source = input?.message;
+                const stored = MessageStore.getMessage(activeTarget.channelId, activeTarget.id);
+                const authorId = source?.author?.id ?? stored?.author?.id;
+                if (authorId !== currentUserId()) return;
+
+                const startedAt = activeTarget.startedAt ?? messageTime(source) ?? messageTime(stored);
+                if (!Number.isFinite(startedAt)) return;
+
+                message.timestamp = base ? base + " · " + formatElapsed(startedAt) : formatElapsed(startedAt);
+            } catch (error) {
+                logger.error("Elapsed Timer couldn't decorate a message row", error);
+            }
+        }
+                unpatch = patcher.after("generate", RowManager.prototype, decorateRow);
+        dispatcher.subscribe("MESSAGE_CREATE", onMessageCreate);
+        dispatcher.subscribe("CHANNEL_SELECT", onChannelSelect);
+
+        selectChannel(SelectedChannelStore.getChannelId());
+
+        interval = setInterval(() => {
+            if (activeTarget) redrawMessage(activeTarget.channelId, activeTarget.id);
+        }, 1000);
 
         this._elapsedTimerCleanup = () => {
             if (interval !== null) clearInterval(interval);
+            interval = null;
+            dispatcher.unsubscribe("MESSAGE_CREATE", onMessageCreate);
+            dispatcher.unsubscribe("CHANNEL_SELECT", onChannelSelect);
 
-            if (activeTarget) {
-                redrawMessage(activeTarget.channelId, activeTarget.id);
-            }
+            const previous = activeTarget;
+            activeTarget = null;
+            if (previous) redrawMessage(previous.channelId, previous.id);
 
             if (unpatch) unpatch();
-
+            unpatch = null;
             pendingRedraw.clear();
-            activeTarget = null;
-            activeMessageId = null;
-            lastChannelId = null;
-
+            baseTimestamps.clear();
+            activeChannelId = null;
             delete this._elapsedTimerCleanup;
         };
     },
