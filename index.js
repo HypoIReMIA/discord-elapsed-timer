@@ -1,9 +1,11 @@
+
 ({
     onLoad() {
         const { metro, patcher, logger } = vendetta;
         const RowManager = metro.findByName("RowManager");
         const SelectedChannelStore = metro.findByStoreName("SelectedChannelStore");
         const MessageStore = metro.findByStoreName("MessageStore");
+        const UserStore = metro.findByStoreName("UserStore");
         const dispatcher = metro.common?.FluxDispatcher;
 
         if (typeof RowManager?.prototype?.generate !== "function") {
@@ -11,11 +13,14 @@
         }
         if (typeof SelectedChannelStore?.getChannelId !== "function" ||
             typeof MessageStore?.getMessages !== "function" ||
+            typeof UserStore?.getCurrentUser !== "function" ||
             typeof dispatcher?.dispatch !== "function") {
             throw new Error("Discord's message stores or dispatcher weren't found");
         }
 
         const pendingRedraw = new Set();
+        let activeTarget = null;
+        let activeMessageId = null;
         let unpatch = null;
         let interval = null;
 
@@ -56,24 +61,28 @@
                 const renderedMessage = row?.type === 1 ? row.message : undefined;
                 const sourceMessage = options?.message;
 
-                if (!renderedMessage || !sourceMessage ||
-                    typeof renderedMessage.timestamp !== "string") return;
-
-                const timestamp = messageTime(sourceMessage);
-                if (!Number.isFinite(timestamp)) return;
+                if (!renderedMessage || !sourceMessage) return;
 
                 if (pendingRedraw.delete(sourceMessage.id)) {
                     row.changeType = 2;
                 }
 
+                if (sourceMessage.id !== activeMessageId ||
+                    typeof renderedMessage.timestamp !== "string") return;
+
+                const timestamp = messageTime(sourceMessage);
+                if (!Number.isFinite(timestamp)) return;
+
+                const baseTimestamp = renderedMessage.timestamp.replace(/ · \d{2,}:\d{2}:\d{2}$/, "");
                 renderedMessage.timestamp =
-                    `${renderedMessage.timestamp} · ${formatElapsed(timestamp)}`;
+                    `${baseTimestamp} · ${formatElapsed(timestamp)}`;
             } catch (error) {
-                logger.error("Elapsed Timer couldn't update a message timestamp", error);
+                logger.error("Elapsed Timer couldn't update the latest sent message", error);
             }
         });
 
         function redrawMessage(channelId, messageId) {
+            if (!channelId || !messageId) return;
             pendingRedraw.add(messageId);
 
             setTimeout(() => {
@@ -86,35 +95,64 @@
                     logger.error("Elapsed Timer couldn't refresh a message", error);
                 }
             }, 0);
-
-            setTimeout(() => pendingRedraw.delete(messageId), 3000);
         }
 
-        function refreshVisibleMessages() {
+        function refreshLatestSentMessage() {
             try {
                 const channelId = SelectedChannelStore.getChannelId();
-                if (!channelId) return;
+                const userId = UserStore.getCurrentUser()?.id;
+
+                if (!channelId || !userId) {
+                    if (activeTarget) redrawMessage(activeTarget.channelId, activeTarget.id);
+                    activeTarget = null;
+                    activeMessageId = null;
+                    return;
+                }
 
                 const collection = MessageStore.getMessages(channelId);
                 const messages = collection?.toArray?.() ?? collection?._array ?? [];
 
-                for (const message of messages.slice(-60)) {
-                    if (message?.id && message?.channel_id) {
-                        redrawMessage(message.channel_id, message.id);
+                let latest = null;
+                for (let i = messages.length - 1; i >= 0; i--) {
+                    const message = messages[i];
+                    if (message?.author?.id === userId) {
+                        latest = message;
+                        break;
                     }
                 }
+
+                const nextTarget = latest?.id
+                    ? { channelId: latest.channel_id ?? channelId, id: latest.id }
+                    : null;
+
+                const changed = activeTarget?.id !== nextTarget?.id ||
+                    activeTarget?.channelId !== nextTarget?.channelId;
+
+                if (changed && activeTarget) {
+                    redrawMessage(activeTarget.channelId, activeTarget.id);
+                }
+
+                activeTarget = nextTarget;
+                activeMessageId = nextTarget?.id ?? null;
+
+                if (activeTarget) {
+                    redrawMessage(activeTarget.channelId, activeTarget.id);
+                }
             } catch (error) {
-                logger.error("Elapsed Timer couldn't refresh the chat", error);
+                logger.error("Elapsed Timer couldn't find the latest sent message", error);
             }
         }
 
-        interval = setInterval(refreshVisibleMessages, 1000);
-        refreshVisibleMessages();
+        interval = setInterval(refreshLatestSentMessage, 1000);
+        refreshLatestSentMessage();
 
         this._elapsedTimerCleanup = () => {
             if (interval !== null) clearInterval(interval);
+            if (activeTarget) redrawMessage(activeTarget.channelId, activeTarget.id);
             if (unpatch) unpatch();
             pendingRedraw.clear();
+            activeTarget = null;
+            activeMessageId = null;
             delete this._elapsedTimerCleanup;
         };
     },
